@@ -58,7 +58,11 @@ func main() {
 	fmt.Println(publicPEM)
 
 	// 3. 模拟加密解密流程
-	originalMessage := "mySecretPassword123"
+	originalMessage := "mySecretPassword12345678901234567890" +
+		"123456789123456789012345678901234567890123456789123456789012345678901234567890" +
+		"123456789123456789012345678901234567890123456789123456789012345678901234567890" +
+		"123456789123456789012345678901234567890123456789123456789012345678901234567890" +
+		"123456789123456789012345678901234567890123456789123456789012345678901234567890"
 	fmt.Printf("\n原始消息: %s\n", originalMessage)
 
 	// 前端用公钥加密
@@ -74,6 +78,19 @@ func main() {
 		log.Fatal("解密失败:", err)
 	}
 	fmt.Printf("解密后: %s\n", decrypted)
+
+	// 测试PKCS1v1.5
+	encrypted, err = crypt.RSAEncryptWithPKCS1v15(originalMessage, publicPEM)
+	if err != nil {
+		log.Fatal("加密失败:", err)
+	}
+	fmt.Printf("PKCS1v1.5加密后 (Base64): %s\n", encrypted)
+
+	decrypted, err = crypt.RSADecryptWithPKCS1v15(encrypted, privatePEM)
+	if err != nil {
+		log.Fatal("解密失败:", err)
+	}
+	fmt.Printf("PKCS1v1.5解密后: %s\n", decrypted)
 
 	// 验证
 	if originalMessage == decrypted {

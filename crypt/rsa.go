@@ -143,22 +143,43 @@ func decodeToDER(data []byte) ([]byte, error) {
 }
 
 // RSAEncryptWithPublicKey 用公钥加密（OAEP填充）
+// 使用分段加密，分段长度 publicKey.Size() - 2*hash.Size() - 2
 func RSAEncryptWithPublicKey(message, pubKey string) (string, error) {
 	publicKey, err := LoadPublicKey(pubKey)
 	if err != nil {
 		return "", err
 	}
 
+	plain := []byte(message)
 	hash := sha256.New()
-	encryptedBytes, err := rsa.EncryptOAEP(hash, rand.Reader, publicKey, []byte(message), nil)
-	if err != nil {
-		return "", err
+	keySize := publicKey.Size()
+	hashLen := hash.Size()
+
+	maxPlain := keySize - 2*hashLen - 2
+	if maxPlain <= 0 {
+		return "", fmt.Errorf("rsa key too small for OAEP")
 	}
 
-	return base64.StdEncoding.EncodeToString(encryptedBytes), nil
+	var encrypted []byte
+	for start := 0; start < len(plain); start += maxPlain {
+		end := start + maxPlain
+		if end > len(plain) {
+			end = len(plain)
+		}
+
+		part, err := rsa.EncryptOAEP(hash, rand.Reader, publicKey, plain[start:end], nil)
+		if err != nil {
+			return "", err
+		}
+
+		encrypted = append(encrypted, part...)
+	}
+
+	return base64.StdEncoding.EncodeToString(encrypted), nil
 }
 
 // RSADecryptWithPrivateKey 用私钥解密（OAEP填充）
+// 使用分段加密，分段长度 publicKey.Size() - 2*hash.Size() - 2
 func RSADecryptWithPrivateKey(encryptedMessage, prvKey string) (string, error) {
 	privateKey, err := LoadPrivateKey(prvKey)
 	if err != nil {
@@ -171,14 +192,91 @@ func RSADecryptWithPrivateKey(encryptedMessage, prvKey string) (string, error) {
 	}
 
 	hash := sha256.New()
-	decryptedBytes, err := rsa.DecryptOAEP(hash, rand.Reader, privateKey, encryptedBytes, nil)
+	keySize := privateKey.Size()
+	if len(encryptedBytes) == 0 || len(encryptedBytes)%keySize != 0 {
+		return "", fmt.Errorf("invalid oaep ciphertext length")
+	}
+
+	var decrypted []byte
+	for start := 0; start < len(encryptedBytes); start += keySize {
+		end := start + keySize
+		part, err := rsa.DecryptOAEP(hash, rand.Reader, privateKey, encryptedBytes[start:end], nil)
+		if err != nil {
+			return "", err
+		}
+
+		decrypted = append(decrypted, part...)
+	}
+
+	return string(decrypted), nil
+}
+
+// RSAEncryptWithPKCS1v15 用公钥加密
+// 使用分段加密，分段长度 publicKey.Size() - 11
+func RSAEncryptWithPKCS1v15(message, pubKey string) (string, error) {
+	publicKey, err := LoadPublicKey(pubKey)
 	if err != nil {
 		return "", err
 	}
 
-	return string(decryptedBytes), nil
+	plain := []byte(message)
+	keySize := publicKey.Size() // 例如 2048 位密钥 = 256 字节
+	maxBlock := keySize - 11    // PKCS1Padding 固定开销 11 字节
+	if maxBlock <= 0 {
+		return "", fmt.Errorf("rsa key size too small")
+	}
+
+	var encrypted []byte
+	for start := 0; start < len(plain); start += maxBlock {
+		end := start + maxBlock
+		if end > len(plain) {
+			end = len(plain)
+		}
+
+		part, err := rsa.EncryptPKCS1v15(rand.Reader, publicKey, plain[start:end])
+		if err != nil {
+			return "", err
+		}
+
+		encrypted = append(encrypted, part...)
+	}
+
+	return base64.StdEncoding.EncodeToString(encrypted), nil
 }
 
+// RSADecryptWithPKCS1v15 用私钥解密
+// 使用分段加密，分段长度 publicKey.Size() - 11
+func RSADecryptWithPKCS1v15(encryptedMessage, prvKey string) (string, error) {
+	privateKey, err := LoadPrivateKey(prvKey)
+	if err != nil {
+		return "", err
+	}
+
+	encryptedBytes, err := base64.StdEncoding.DecodeString(encryptedMessage)
+	if err != nil {
+		return "", err
+	}
+
+	keySize := privateKey.Size()
+	if len(encryptedBytes)%keySize != 0 {
+		return "", fmt.Errorf("invalid ciphertext length")
+	}
+
+	var decrypted []byte
+	for start := 0; start < len(encryptedBytes); start += keySize {
+		end := start + keySize
+		part, err := rsa.DecryptPKCS1v15(rand.Reader, privateKey, encryptedBytes[start:end])
+		if err != nil {
+			return "", err
+		}
+
+		decrypted = append(decrypted, part...)
+	}
+
+	return string(decrypted), nil
+}
+
+// SHA256WithRSASign RSA使用私钥匙签名
 func SHA256WithRSASign(content, prvKey string) (sign string, err error) {
 	privateKey, err := LoadPrivateKey(prvKey)
 	if err != nil {
@@ -197,6 +295,7 @@ func SHA256WithRSASign(content, prvKey string) (sign string, err error) {
 	return
 }
 
+// SHA256WithRSAVerify RSA使用公钥验签名
 func SHA256WithRSAVerify(origdata, ciphertext, publicKey string) (bool, error) {
 	pub, err := LoadPublicKey(publicKey)
 	if err != nil {
