@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -64,6 +65,7 @@ func (l *Logger) WithOptions(opt Option) {
 				FileName: opt.LogPath,
 				Mode:     rotateFileModeDaily,
 				MaxDays:  opt.MaxDays,
+				MaxSize:  opt.MaxFileSize,
 			})
 			writer.Init()
 			l.out = writer
@@ -116,29 +118,32 @@ func (l *Logger) log(level Level, offset int, msg string, args ...any) {
 		return
 	}
 
-	msg = tag + msg
 	caller := ""
 	if l.callerEnabled {
 		caller = getCallerPrefix(3 + l.callerSkip + offset)
 	}
 
-	outMsg := fmt.Sprintf("%s%s%s%s\n",
-		time.Now().Format("2006-01-02 15:04:05.000 "),
-		level.LogPrefix(),
-		caller,
-		getMessage(msg, args),
-	)
+	bufp := lineBufPool.Get().(*[]byte)
+	buf := (*bufp)[:0]
+	buf = appendTimestamp(buf, time.Now())
+	buf = append(buf, level.LogPrefix()...)
+	buf = append(buf, caller...)
+	buf = append(buf, tag...)
+	buf = appendMessage(buf, msg, args)
+	buf = append(buf, '\n')
 
+	// writer 实现内部已经串行化（rotateFileWriter/consoleWriter 各自持有锁），
+	// 这里不再套一层 outMu，避免每条日志两次加锁
 	if lw, ok := l.out.(writer); ok {
+		_, _ = lw.WriteLog(buf, level)
+	} else {
 		l.outMu.Lock()
-		defer l.outMu.Unlock()
-		_, _ = lw.WriteLog([]byte(outMsg), level)
-		return
+		_, _ = l.out.Write(buf)
+		l.outMu.Unlock()
 	}
 
-	l.outMu.Lock()
-	defer l.outMu.Unlock()
-	_, _ = l.out.Write([]byte(outMsg))
+	*bufp = buf[:0]
+	lineBufPool.Put(bufp)
 }
 
 func (l *Logger) Error(format string, v ...any) {
@@ -165,21 +170,70 @@ func (l *Logger) Log(level Level, offset int, msg string, args ...any) {
 	l.log(level, offset, msg, args...)
 }
 
-func getMessage(template string, fmtArgs []any) string {
+// lineBufPool 复用行缓冲，避免每条日志都分配 []byte
+var lineBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 256)
+		return &b
+	},
+}
+
+const timeLayout = "2006-01-02 15:04:05"
+
+type timeCacheEntry struct {
+	sec  int64
+	text string
+}
+
+// timeCache 缓存当前这一秒的时间前缀；时间格式化是每条日志里最贵的固定开销之一
+var timeCache atomic.Pointer[timeCacheEntry]
+
+// appendTimestamp 追加 "2006-01-02 15:04:05.000 "，
+// 其中秒级部分每秒只格式化一次，毫秒部分现算
+func appendTimestamp(dst []byte, now time.Time) []byte {
+	sec := now.Unix()
+	entry := timeCache.Load()
+	if entry == nil || entry.sec != sec {
+		entry = &timeCacheEntry{sec: sec, text: now.Format(timeLayout)}
+		timeCache.Store(entry)
+	}
+	dst = append(dst, entry.text...)
+	dst = append(dst, '.')
+	dst = appendPad(dst, uint64(now.Nanosecond()/1e6), 3)
+	return append(dst, ' ')
+}
+
+// appendPad 追加十进制数字，左侧补 0 到 width 位，零分配
+func appendPad(dst []byte, v uint64, width int) []byte {
+	var tmp [20]byte
+	i := len(tmp)
+	for {
+		i--
+		tmp[i] = byte('0' + v%10)
+		v /= 10
+		width--
+		if v == 0 && width <= 0 {
+			break
+		}
+	}
+	return append(dst, tmp[i:]...)
+}
+
+func appendMessage(dst []byte, template string, fmtArgs []any) []byte {
 	if len(fmtArgs) == 0 {
-		return template
+		return append(dst, template...)
 	}
 
 	if template != "" {
-		return fmt.Sprintf(template, fmtArgs...)
+		return fmt.Appendf(dst, template, fmtArgs...)
 	}
 
 	if len(fmtArgs) == 1 {
 		if str, ok := fmtArgs[0].(string); ok {
-			return str
+			return append(dst, str...)
 		}
 	}
-	return fmt.Sprint(fmtArgs...)
+	return fmt.Append(dst, fmtArgs...)
 }
 
 func getCallerPrefix(skip int) string {

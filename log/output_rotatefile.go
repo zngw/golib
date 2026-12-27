@@ -7,12 +7,16 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
 var defaultLogFileName = "file.log"
+
+// 单个日志文件默认大小上限：1GB，达到后切新文件
+const defaultMaxFileSize int64 = 1024 * 1024 * 1024
 
 type rotateFileMode string
 
@@ -27,13 +31,20 @@ type rotateFileConfig struct {
 	FileName string
 	Mode     rotateFileMode
 	MaxDays  int
+	MaxSize  int64 // 单文件大小上限（字节），<=0 使用 defaultMaxFileSize
 }
 
 type rotateFileWriter struct {
 	cfg rotateFileConfig
 
-	mu     sync.Mutex
-	file   *os.File
+	// mu 保护 file 与当前文件大小，写日志主路径与轮转都会用到
+	mu   sync.Mutex
+	file *os.File
+	size int64
+
+	// stopMu 只保护 stopCh 与后台 goroutine 的启停，不能与 mu 嵌套使用：
+	// 后台 goroutine 在轮转时会去抢 mu，若 stop 路径持有 mu 再 wg.Wait 就会死锁
+	stopMu sync.Mutex
 	stopCh chan struct{}
 	wg     sync.WaitGroup
 }
@@ -42,38 +53,45 @@ func newRotateFileWriter(cfg rotateFileConfig) *rotateFileWriter {
 	if cfg.FileName == "" {
 		cfg.FileName = defaultLogFileName
 	}
+	if cfg.MaxSize <= 0 {
+		cfg.MaxSize = defaultMaxFileSize
+	}
 	fw := &rotateFileWriter{
-		cfg:    cfg,
-		stopCh: make(chan struct{}),
+		cfg: cfg,
 	}
 	return fw
 }
 
+// stopDailyGoroutine 停止后台日切 goroutine，调用前不得持有 fw.mu
 func (fw *rotateFileWriter) stopDailyGoroutine() {
-	if fw.stopCh != nil {
-		select {
-		case <-fw.stopCh:
-		default:
-			close(fw.stopCh)
-		}
-		fw.wg.Wait()
-		fw.stopCh = nil
+	fw.stopMu.Lock()
+	defer fw.stopMu.Unlock()
+
+	if fw.stopCh == nil {
+		return
 	}
+	close(fw.stopCh)
+	fw.stopCh = nil
+	fw.wg.Wait()
 }
 
 func (fw *rotateFileWriter) Init() {
-	fw.mu.Lock()
-	defer fw.mu.Unlock()
 	fw.stopDailyGoroutine()
-	fw.stopCh = make(chan struct{})
-	if fw.cfg.Mode == rotateFileModeDaily {
-		stopCh := fw.stopCh
-		fw.wg.Add(1)
-		go func() {
-			defer fw.wg.Done()
-			fw.dailyRotate(stopCh)
-		}()
+
+	if fw.cfg.Mode != rotateFileModeDaily {
+		return
 	}
+
+	fw.stopMu.Lock()
+	stopCh := make(chan struct{})
+	fw.stopCh = stopCh
+	fw.wg.Add(1)
+	fw.stopMu.Unlock()
+
+	go func() {
+		defer fw.wg.Done()
+		fw.dailyRotate(stopCh)
+	}()
 }
 
 func (fw *rotateFileWriter) Write(p []byte) (n int, err error) {
@@ -90,7 +108,18 @@ func (fw *rotateFileWriter) WriteLog(p []byte, _ Level) (int, error) {
 		}
 	}
 
+	// 已达大小上限：先切新文件再写。续写的旧文件可能本来就超限，
+	// 所以必须在打开之后再判断一次。切分失败时继续写旧文件，宁可变大也不丢日志
+	if fw.size >= fw.cfg.MaxSize {
+		if err := fw.rotate(); err != nil && fw.file == nil {
+			if err := fw.openExistingOrNew(); err != nil {
+				return 0, err
+			}
+		}
+	}
+
 	n, err := fw.file.Write(p)
+	fw.size += int64(n)
 	return n, err
 }
 
@@ -119,7 +148,7 @@ func (fw *rotateFileWriter) rotate() error {
 }
 
 func (fw *rotateFileWriter) openExistingOrNew() error {
-	_, err := os.Stat(fw.cfg.FileName)
+	info, err := os.Stat(fw.cfg.FileName)
 	if os.IsNotExist(err) {
 		return fw.openNew()
 	}
@@ -132,6 +161,8 @@ func (fw *rotateFileWriter) openExistingOrNew() error {
 		return fw.openNew()
 	}
 	fw.file = file
+	// 续写已有文件时要用磁盘上的真实大小判断是否该切分
+	fw.size = info.Size()
 	return nil
 }
 
@@ -143,12 +174,17 @@ func (fw *rotateFileWriter) openNew() error {
 
 	mode := os.FileMode(0o600)
 	info, err := os.Stat(fw.cfg.FileName)
-	if err == nil {
+	switch {
+	case err == nil:
 		mode = info.Mode()
 		newName := fw.backupName(fw.cfg.FileName, time.Now())
 		if err := os.Rename(fw.cfg.FileName, newName); err != nil {
 			return fmt.Errorf("rename logfile error: %s", err)
 		}
+	case os.IsNotExist(err):
+	default:
+		// 不要继续往下走：OpenFile 带 O_TRUNC 会把无法 stat 的旧文件截断
+		return fmt.Errorf("get stat of logfile error: %s", err)
 	}
 
 	f, err := os.OpenFile(fw.cfg.FileName, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
@@ -156,11 +192,17 @@ func (fw *rotateFileWriter) openNew() error {
 		return fmt.Errorf("open new logfile error: %s", err)
 	}
 	fw.file = f
+	fw.size = 0
 	return nil
 }
 
 var backupTimeFormat = "20060102-150405"
 
+// backupTimeLen 是时间戳固定长度（布局里都是定长字段）
+const backupTimeLen = len("20060102-150405")
+
+// backupName 生成备份文件名。同一秒内可能多次轮转，此时追加 -1、-2 … 序号，
+// 避免 os.Rename 覆盖上一个备份导致日志丢失
 func (fw *rotateFileWriter) backupName(name string, t time.Time) string {
 	dir := filepath.Dir(name)
 	filename := filepath.Base(name)
@@ -168,7 +210,14 @@ func (fw *rotateFileWriter) backupName(name string, t time.Time) string {
 	prefix := filename[:len(filename)-len(ext)]
 
 	timestamp := t.Format(backupTimeFormat)
-	return filepath.Join(dir, fmt.Sprintf("%s.%s%s", prefix, timestamp, ext))
+	candidate := filepath.Join(dir, fmt.Sprintf("%s.%s%s", prefix, timestamp, ext))
+	for i := 1; i <= 10000; i++ {
+		if _, err := os.Lstat(candidate); os.IsNotExist(err) {
+			return candidate
+		}
+		candidate = filepath.Join(dir, fmt.Sprintf("%s.%s-%d%s", prefix, timestamp, i, ext))
+	}
+	return candidate
 }
 
 func (fw *rotateFileWriter) parseTimeFromBackupName(filename, prefix, ext string) (time.Time, error) {
@@ -178,32 +227,82 @@ func (fw *rotateFileWriter) parseTimeFromBackupName(filename, prefix, ext string
 	if !strings.HasSuffix(filename, ext) {
 		return time.Time{}, errors.New("missmatched ext")
 	}
-	if len(prefix) >= len(filename)-len(ext) {
+
+	if len(filename) <= len(prefix)+len(ext) {
 		return time.Time{}, errors.New("missmatched prefix and ext")
 	}
-	timestamp := filename[len(prefix) : len(filename)-len(ext)]
-	return time.ParseInLocation(backupTimeFormat, timestamp, time.Local)
+
+	base := filename[len(prefix) : len(filename)-len(ext)]
+	if len(base) < backupTimeLen {
+		return time.Time{}, errors.New("missmatched prefix and ext")
+	}
+
+	t, err := time.ParseInLocation(backupTimeFormat, base[:backupTimeLen], time.Local)
+	if err != nil {
+		return time.Time{}, err
+	}
+
+	// 容忍同秒冲突时追加的 -N 序号
+	if rest := base[backupTimeLen:]; rest != "" {
+		if !strings.HasPrefix(rest, "-") {
+			return time.Time{}, errors.New("missmatched backup name suffix")
+		}
+		if _, err := strconv.Atoi(rest[1:]); err != nil {
+			return time.Time{}, errors.New("missmatched backup name suffix")
+		}
+	}
+	return t, nil
 }
 
 func (fw *rotateFileWriter) dir() string {
 	return filepath.Dir(fw.cfg.FileName)
 }
 
-func (fw *rotateFileWriter) dailyRotate(stopCh <-chan struct{}) {
-	for {
-		now := time.Now()
-		nextHour := now.Truncate(time.Hour).Add(time.Hour)
-		select {
-		case <-time.After(nextHour.Sub(now)):
-		case <-stopCh:
-			return
-		}
+// nextMidnight 返回 now 之后的第一个本地零点。
+// 不能用 now.Truncate(time.Hour) + time.Hour：Truncate 按绝对时间取整，
+// 在 +5:30、+5:45 这类时区永远不会落在本地整点，日切会失效。
+func nextMidnight(now time.Time) time.Time {
+	y, m, d := now.Date()
+	return time.Date(y, m, d+1, 0, 0, 0, 0, now.Location())
+}
 
-		if nextHour.Hour() == 0 {
-			_ = fw.Rotate()
-			time.Sleep(time.Minute)
+// sleepUntil 等待到 t；收到停止信号返回 false
+func sleepUntil(stopCh <-chan struct{}, t time.Time) bool {
+	if d := time.Until(t); d > 0 {
+		timer := time.NewTimer(d)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-stopCh:
+			return false
 		}
 	}
+	return true
+}
+
+func (fw *rotateFileWriter) dailyRotate(stopCh <-chan struct{}) {
+	for {
+		if !sleepUntil(stopCh, nextMidnight(time.Now())) {
+			return
+		}
+		if !fw.rotateWithRetry(stopCh) {
+			return
+		}
+	}
+}
+
+// rotateWithRetry 轮转失败时每分钟重试，最多一小时；返回 false 表示收到停止信号
+func (fw *rotateFileWriter) rotateWithRetry(stopCh <-chan struct{}) bool {
+	const maxRetry = 60
+	for i := 0; i < maxRetry; i++ {
+		if err := fw.Rotate(); err == nil {
+			return true
+		}
+		if !sleepUntil(stopCh, time.Now().Add(time.Minute)) {
+			return false
+		}
+	}
+	return true
 }
 
 type logFileInfo struct {
@@ -273,9 +372,11 @@ func (fw *rotateFileWriter) clearFiles() error {
 }
 
 func (fw *rotateFileWriter) Close() error {
+	// 先停 goroutine（不持 mu），否则可能与零点轮转抢锁死锁
+	fw.stopDailyGoroutine()
+
 	fw.mu.Lock()
 	defer fw.mu.Unlock()
-	fw.stopDailyGoroutine()
 	return fw.closeFile()
 }
 

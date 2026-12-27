@@ -4,6 +4,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 )
 
 // brush is a color join function
@@ -55,6 +56,7 @@ type consoleConfig struct {
 
 type consoleWriter struct {
 	cfg consoleConfig
+	mu  sync.Mutex
 	w   io.Writer
 }
 
@@ -66,6 +68,8 @@ func newConsoleWriter(cfg consoleConfig) io.Writer {
 }
 
 func (cw *consoleWriter) Write(p []byte) (n int, err error) {
+	cw.mu.Lock()
+	defer cw.mu.Unlock()
 	return cw.w.Write(p)
 }
 
@@ -74,6 +78,8 @@ func (cw *consoleWriter) WriteLog(p []byte, level Level) (n int, err error) {
 		p = []byte(strings.Replace(string(p), level.LogPrefix(), colorBrushByLevel(level)(level.LogPrefix()), 1))
 	}
 
+	cw.mu.Lock()
+	defer cw.mu.Unlock()
 	return cw.w.Write(p)
 }
 
