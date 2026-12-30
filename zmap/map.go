@@ -11,6 +11,7 @@ import (
 
 // ZMap 是一个线程安全的map，针对高频读取和低频写入进行了优化。
 // map keys < 1000时，其性能优于 sync.Map。
+// 零值 ZMap 可直接使用（写操作会惰性初始化内部 map）。
 type ZMap[K comparable, V any] struct {
 	mu   sync.RWMutex
 	data map[K]V
@@ -26,13 +27,16 @@ func New[K comparable, V any]() *ZMap[K, V] {
 // Clean 清空
 func (zm *ZMap[K, V]) Clean() {
 	zm.mu.Lock()
-	clear(zm.data)
+	zm.data = make(map[K]V)
 	zm.mu.Unlock()
 }
 
 // Store 存储键值对
 func (zm *ZMap[K, V]) Store(key K, value V) {
 	zm.mu.Lock()
+	if zm.data == nil {
+		zm.data = make(map[K]V)
+	}
 	zm.data[key] = value
 	zm.mu.Unlock()
 }
@@ -54,11 +58,34 @@ func (zm *ZMap[K, V]) LoadOrStore(key K, value V) (actual V, loaded bool) {
 	if v, ok := zm.data[key]; ok {
 		return v, true
 	}
+	if zm.data == nil {
+		zm.data = make(map[K]V)
+	}
 	zm.data[key] = value
 	return value, false
 }
 
-// CompareAndSwap 如果m中存在key，且值等于old， 不更新值返回false;否则更新值，返回true
+// valueEqual 比较两个值是否相等：
+// 可比较类型使用 ==（指针比较地址）；不可比较类型（slice/map/func 等）回退 reflect.DeepEqual。
+func valueEqual[V any](a, b V) bool {
+	va, vb := any(a), any(b)
+	if va == nil || vb == nil {
+		return va == nil && vb == nil
+	}
+	if reflect.TypeOf(va) != reflect.TypeOf(vb) {
+		return false
+	}
+	// Value.Comparable 会递归检查接口动态值、结构体字段等，
+	// 避免类型本身 comparable 但运行时 dynamic value 不可比较导致 panic。
+	if reflect.ValueOf(va).Comparable() {
+		return va == vb
+	}
+	return reflect.DeepEqual(va, vb)
+}
+
+// CompareAndSwap 如果m中存在key，且值等于old，则更新为new并返回true；否则返回false。
+// 值相等判定：可比较类型使用 ==（指针比较地址）；不可比较类型回退 reflect.DeepEqual。
+// 注意：m 中不存在 key 时返回 false（与 sync.Map.CompareAndSwap 一致）。
 func (zm *ZMap[K, V]) CompareAndSwap(key K, old, new V) bool {
 	zm.mu.Lock()
 	defer zm.mu.Unlock()
@@ -67,10 +94,7 @@ func (zm *ZMap[K, V]) CompareAndSwap(key K, old, new V) bool {
 	if !exists {
 		return false
 	}
-
-	// 使用泛型"深度值相等"来比较，不是指针相等
-	// 性能比 == 慢约 10～100 倍（取决于数据结构复杂度）
-	if !reflect.DeepEqual(current, old) {
+	if !valueEqual(current, old) {
 		return false
 	}
 
@@ -78,7 +102,8 @@ func (zm *ZMap[K, V]) CompareAndSwap(key K, old, new V) bool {
 	return true
 }
 
-// CompareAndDelete 如果m中存在key，且其值等于old，则删除该键值对并返回 true；否则返回 false
+// CompareAndDelete 如果m中存在key，且其值等于old，则删除该键值对并返回 true；否则返回 false。
+// 值相等判定：可比较类型使用 ==（指针比较地址）；不可比较类型回退 reflect.DeepEqual。
 func (zm *ZMap[K, V]) CompareAndDelete(key K, old V) (deleted bool) {
 	zm.mu.Lock()
 	defer zm.mu.Unlock()
@@ -87,10 +112,7 @@ func (zm *ZMap[K, V]) CompareAndDelete(key K, old V) (deleted bool) {
 	if !exists {
 		return false
 	}
-
-	// 使用泛型"深度值相等"来比较，不是指针相等
-	// 性能比 == 慢约 10～100 倍（取决于数据结构复杂度）
-	if !reflect.DeepEqual(current, old) {
+	if !valueEqual(current, old) {
 		return false
 	}
 
@@ -134,13 +156,21 @@ func (zm *ZMap[K, V]) Len() int {
 
 // Range 会依次对map中的每个键和值调用 f 函数。
 // 如果 f 返回 false，range 将停止迭代。
-// 注意：在整个迭代过程中，Range 会持有读取锁！
-// 对于大型映射表或 f 函数执行速度较慢的情况，请考虑先复制键/值对。
+// 遍历基于快照，回调在锁外执行，回调中可以安全调用 ZMap 的其他方法。
 func (zm *ZMap[K, V]) Range(f func(key K, value V) bool) {
+	type pair struct {
+		key   K
+		value V
+	}
 	zm.mu.RLock()
-	defer zm.mu.RUnlock()
+	pairs := make([]pair, 0, len(zm.data))
 	for k, v := range zm.data {
-		if !f(k, v) {
+		pairs = append(pairs, pair{key: k, value: v})
+	}
+	zm.mu.RUnlock()
+
+	for _, p := range pairs {
+		if !f(p.key, p.value) {
 			break
 		}
 	}

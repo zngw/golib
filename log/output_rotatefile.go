@@ -38,9 +38,10 @@ type rotateFileWriter struct {
 	cfg rotateFileConfig
 
 	// mu 保护 file 与当前文件大小，写日志主路径与轮转都会用到
-	mu   sync.Mutex
-	file *os.File
-	size int64
+	mu          sync.Mutex
+	file        *os.File
+	size        int64
+	lastCleanup time.Time // 上次清理过期备份的时间，避免每次按大小切分都扫描目录
 
 	// stopMu 只保护 stopCh 与后台 goroutine 的启停，不能与 mu 嵌套使用：
 	// 后台 goroutine 在轮转时会去抢 mu，若 stop 路径持有 mu 再 wg.Wait 就会死锁
@@ -123,11 +124,8 @@ func (fw *rotateFileWriter) WriteLog(p []byte, _ Level) (int, error) {
 	return n, err
 }
 
-func (fw *rotateFileWriter) CloseLog() {
-	err := fw.Close()
-	if err != nil {
-		return
-	}
+func (fw *rotateFileWriter) CloseLog() error {
+	return fw.Close()
 }
 
 func (fw *rotateFileWriter) Rotate() error {
@@ -143,7 +141,14 @@ func (fw *rotateFileWriter) rotate() error {
 	if err := fw.openNew(); err != nil {
 		return err
 	}
-	_ = fw.clearFiles()
+	// 过期备份清理按小时节流，避免频繁按大小切分时反复扫描目录
+	if fw.cfg.Mode == rotateFileModeDaily && fw.cfg.MaxDays > 0 {
+		now := time.Now()
+		if fw.lastCleanup.IsZero() || now.Sub(fw.lastCleanup) >= time.Hour {
+			_ = fw.clearFiles()
+			fw.lastCleanup = now
+		}
+	}
 	return nil
 }
 
@@ -217,7 +222,15 @@ func (fw *rotateFileWriter) backupName(name string, t time.Time) string {
 		}
 		candidate = filepath.Join(dir, fmt.Sprintf("%s.%s-%d%s", prefix, timestamp, i, ext))
 	}
-	return candidate
+	// 极端情况下同一秒超过 10000 次轮转，继续用纳秒时间戳生成未占用文件名
+	suffix := time.Now().UnixNano()
+	for {
+		candidate = filepath.Join(dir, fmt.Sprintf("%s.%s-%d%s", prefix, timestamp, suffix, ext))
+		if _, err := os.Lstat(candidate); os.IsNotExist(err) {
+			return candidate
+		}
+		suffix++
+	}
 }
 
 func (fw *rotateFileWriter) parseTimeFromBackupName(filename, prefix, ext string) (time.Time, error) {
@@ -291,10 +304,9 @@ func (fw *rotateFileWriter) dailyRotate(stopCh <-chan struct{}) {
 	}
 }
 
-// rotateWithRetry 轮转失败时每分钟重试，最多一小时；返回 false 表示收到停止信号
+// rotateWithRetry 轮转失败时每分钟持续重试直到成功或收到停止信号；返回 false 表示收到停止信号
 func (fw *rotateFileWriter) rotateWithRetry(stopCh <-chan struct{}) bool {
-	const maxRetry = 60
-	for i := 0; i < maxRetry; i++ {
+	for {
 		if err := fw.Rotate(); err == nil {
 			return true
 		}
@@ -302,7 +314,6 @@ func (fw *rotateFileWriter) rotateWithRetry(stopCh <-chan struct{}) bool {
 			return false
 		}
 	}
-	return true
 }
 
 type logFileInfo struct {

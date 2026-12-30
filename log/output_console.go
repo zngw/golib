@@ -1,9 +1,9 @@
 package log
 
 import (
+	"bytes"
 	"io"
 	"os"
-	"strings"
 	"sync"
 )
 
@@ -48,6 +48,39 @@ func colorBrushByLevel(level Level) brush {
 	}
 }
 
+func colorCodeByLevel(level Level) string {
+	switch level {
+	case LevelTrace:
+		return ""
+	case LevelDebug:
+		return "1;36"
+	case LevelInfo:
+		return "1;34"
+	case LevelWarn:
+		return "1;33"
+	case LevelError:
+		return "1;31"
+	default:
+		return "1;34"
+	}
+}
+
+var levelPrefixBytes = [...][]byte{
+	nil,
+	[]byte("[T] "),
+	[]byte("[D] "),
+	[]byte("[I] "),
+	[]byte("[W] "),
+	[]byte("[E] "),
+}
+
+func colorPrefixByLevel(level Level) []byte {
+	if int(level) > 0 && int(level) < len(levelPrefixBytes) {
+		return levelPrefixBytes[level]
+	}
+	return nil
+}
+
 var _ io.Writer = (*consoleWriter)(nil)
 
 type consoleConfig struct {
@@ -58,6 +91,7 @@ type consoleWriter struct {
 	cfg consoleConfig
 	mu  sync.Mutex
 	w   io.Writer
+	buf []byte // 复用彩色输出缓冲（受 mu 保护）
 }
 
 func newConsoleWriter(cfg consoleConfig) io.Writer {
@@ -74,15 +108,29 @@ func (cw *consoleWriter) Write(p []byte) (n int, err error) {
 }
 
 func (cw *consoleWriter) WriteLog(p []byte, level Level) (n int, err error) {
-	if cw.cfg.Colorful {
-		p = []byte(strings.Replace(string(p), level.LogPrefix(), colorBrushByLevel(level)(level.LogPrefix()), 1))
-	}
-
 	cw.mu.Lock()
 	defer cw.mu.Unlock()
+
+	if cw.cfg.Colorful {
+		code := colorCodeByLevel(level)
+		prefix := colorPrefixByLevel(level)
+		if code != "" && len(prefix) > 0 {
+			if idx := bytes.Index(p, prefix); idx >= 0 {
+				cw.buf = cw.buf[:0]
+				cw.buf = append(cw.buf, p[:idx]...)
+				cw.buf = append(cw.buf, "\033["...)
+				cw.buf = append(cw.buf, code...)
+				cw.buf = append(cw.buf, 'm')
+				cw.buf = append(cw.buf, prefix...)
+				cw.buf = append(cw.buf, "\033[0m"...)
+				cw.buf = append(cw.buf, p[idx+len(prefix):]...)
+				return cw.w.Write(cw.buf)
+			}
+		}
+	}
 	return cw.w.Write(p)
 }
 
-func (cw *consoleWriter) CloseLog() {
-
+func (cw *consoleWriter) CloseLog() error {
+	return nil
 }

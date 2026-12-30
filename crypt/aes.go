@@ -1,7 +1,6 @@
 package crypt
 
 import (
-	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
@@ -113,35 +112,47 @@ func AesEcbDecrypt(ciphertext, key string) (result string, err error) {
 		return
 	}
 
-	decrypted := make([]byte, len(encryptBytes))
 	size := block.BlockSize()
+	if len(encryptBytes) == 0 || len(encryptBytes)%size != 0 {
+		return "", fmt.Errorf("invalid aes ecb ciphertext length")
+	}
 
+	decrypted := make([]byte, len(encryptBytes))
 	for bs, be := 0, size; bs < len(encryptBytes); bs, be = bs+size, be+size {
 		block.Decrypt(decrypted[bs:be], encryptBytes[bs:be])
 	}
 
-	return string(pkcs5UnPadding(decrypted)), nil
+	plain, err := pkcs5UnPadding(decrypted, size)
+	if err != nil {
+		return "", err
+	}
+	return string(plain), nil
 }
 
-// // pkcs5补码算法
-func pkcs5UnPadding(origData []byte) []byte {
-	// 1. 计算数据的总长度
-	length := len(origData)
-	if length == 0 {
-		return origData
+// pkcs5UnPadding 校验并去除 PKCS#5/PKCS#7 填充
+func pkcs5UnPadding(origData []byte, blockSize int) ([]byte, error) {
+	if blockSize <= 0 || len(origData) == 0 || len(origData)%blockSize != 0 {
+		return nil, fmt.Errorf("invalid padded data length")
 	}
-	// 2. 根据填充的字节值得到填充的次数
-	number := int(origData[length-1])
-	if number > length {
-		return origData
+	number := int(origData[len(origData)-1])
+	if number == 0 || number > blockSize || number > len(origData) {
+		return nil, fmt.Errorf("invalid padding")
 	}
-	// 3. 将尾部填充的number个字节去掉
-	return origData[:(length - number)]
+	for _, b := range origData[len(origData)-number:] {
+		if int(b) != number {
+			return nil, fmt.Errorf("invalid padding")
+		}
+	}
+	return origData[:len(origData)-number], nil
 }
 
-// pks5填充的尾部数据
+// pks5填充的尾部数据（总是返回新切片，不改写调用方底层数组）
 func pkcs5Padding(ciphertext []byte, blockSize int) []byte {
 	padding := blockSize - len(ciphertext)%blockSize
-	padtext := bytes.Repeat([]byte{byte(padding)}, padding)
-	return append(ciphertext, padtext...)
+	out := make([]byte, len(ciphertext)+padding)
+	copy(out, ciphertext)
+	for i := len(ciphertext); i < len(out); i++ {
+		out[i] = byte(padding)
+	}
+	return out
 }

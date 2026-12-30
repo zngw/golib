@@ -40,8 +40,11 @@ func parsePublicKeyPEM(block *pem.Block) (*rsa.PublicKey, error) {
 		if err != nil {
 			return nil, err
 		}
-
-		return key.(*rsa.PublicKey), nil
+		pub, ok := key.(*rsa.PublicKey)
+		if !ok {
+			return nil, fmt.Errorf("公钥不是 RSA 类型")
+		}
+		return pub, nil
 
 	case "RSA PUBLIC KEY":
 		return x509.ParsePKCS1PublicKey(block.Bytes)
@@ -60,7 +63,11 @@ func parsePublicKeyBase64OrDER(data []byte) (*rsa.PublicKey, error) {
 
 	// 先尝试 PKIX 公钥
 	if pub, err := x509.ParsePKIXPublicKey(der); err == nil {
-		return pub.(*rsa.PublicKey), nil
+		rsaPub, ok := pub.(*rsa.PublicKey)
+		if !ok {
+			return nil, fmt.Errorf("公钥不是 RSA 类型")
+		}
+		return rsaPub, nil
 	}
 
 	// 再尝试 PKCS#1 RSA 公钥
@@ -99,7 +106,11 @@ func parsePrivateKeyPEM(block *pem.Block) (*rsa.PrivateKey, error) {
 		if err != nil {
 			return nil, err
 		}
-		return key.(*rsa.PrivateKey), nil
+		prv, ok := key.(*rsa.PrivateKey)
+		if !ok {
+			return nil, fmt.Errorf("私钥不是 RSA 类型")
+		}
+		return prv, nil
 
 	case "RSA PRIVATE KEY":
 		return x509.ParsePKCS1PrivateKey(block.Bytes)
@@ -118,7 +129,11 @@ func parsePrivateKeyBase64OrDER(data []byte) (*rsa.PrivateKey, error) {
 
 	// 依次尝试常见私钥格式
 	if key, err := x509.ParsePKCS8PrivateKey(der); err == nil {
-		return key.(*rsa.PrivateKey), nil
+		prv, ok := key.(*rsa.PrivateKey)
+		if !ok {
+			return nil, fmt.Errorf("私钥不是 RSA 类型")
+		}
+		return prv, nil
 	}
 
 	if key, err := x509.ParsePKCS1PrivateKey(der); err == nil {
@@ -161,7 +176,7 @@ func RSAEncryptWithPublicKey(message, pubKey string) (string, error) {
 	}
 
 	var encrypted []byte
-	for start := 0; start < len(plain); start += maxPlain {
+	for start := 0; ; {
 		end := start + maxPlain
 		if end > len(plain) {
 			end = len(plain)
@@ -173,6 +188,10 @@ func RSAEncryptWithPublicKey(message, pubKey string) (string, error) {
 		}
 
 		encrypted = append(encrypted, part...)
+		if end >= len(plain) {
+			break
+		}
+		start = end
 	}
 
 	return base64.StdEncoding.EncodeToString(encrypted), nil
@@ -227,7 +246,7 @@ func RSAEncryptWithPKCS1v15(message, pubKey string) (string, error) {
 	}
 
 	var encrypted []byte
-	for start := 0; start < len(plain); start += maxBlock {
+	for start := 0; ; {
 		end := start + maxBlock
 		if end > len(plain) {
 			end = len(plain)
@@ -239,6 +258,10 @@ func RSAEncryptWithPKCS1v15(message, pubKey string) (string, error) {
 		}
 
 		encrypted = append(encrypted, part...)
+		if end >= len(plain) {
+			break
+		}
+		start = end
 	}
 
 	return base64.StdEncoding.EncodeToString(encrypted), nil
@@ -258,7 +281,7 @@ func RSADecryptWithPKCS1v15(encryptedMessage, prvKey string) (string, error) {
 	}
 
 	keySize := privateKey.Size()
-	if len(encryptedBytes)%keySize != 0 {
+	if len(encryptedBytes) == 0 || len(encryptedBytes)%keySize != 0 {
 		return "", fmt.Errorf("invalid ciphertext length")
 	}
 

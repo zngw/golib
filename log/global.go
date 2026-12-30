@@ -9,6 +9,11 @@ func Init(opt Option) {
 	logger.WithOptions(opt)
 }
 
+// Close 关闭全局日志对象（停止文件轮转 goroutine 并关闭文件）
+func Close() error {
+	return logger.Close()
+}
+
 func Error(format string, v ...any) {
 	logger.Error(format, v...)
 }

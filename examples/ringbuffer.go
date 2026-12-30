@@ -1,3 +1,5 @@
+//go:build ignore
+
 // @Title
 // @Description $
 // @Author  55

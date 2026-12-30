@@ -11,7 +11,9 @@ import (
 
 // Set 集合
 type Set struct {
-	m   sync.Map
+	m sync.Map
+	// mu 串行化 Add/Remove/Clear，保证 num 与 map 中元素数量一致
+	mu  sync.Mutex
 	num atomic.Int32
 }
 
@@ -24,6 +26,8 @@ func New() *Set {
 
 // Add 添加
 func (s *Set) Add(item any) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	_, loaded := s.m.Swap(item, true)
 	if !loaded {
 		s.num.Add(1)
@@ -32,6 +36,8 @@ func (s *Set) Add(item any) {
 
 // Remove 删除
 func (s *Set) Remove(item any) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	_, loaded := s.m.LoadAndDelete(item)
 	if loaded {
 		s.num.Add(-1)
@@ -51,7 +57,10 @@ func (s *Set) Len() int {
 
 // Clear 清除
 func (s *Set) Clear() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.m.Clear()
+	s.num.Store(0)
 }
 
 // IsEmpty 判断是否为空

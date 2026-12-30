@@ -45,7 +45,7 @@ func Ed25519GenerateKeyPair() (prv, pub string, err error) {
 	return
 }
 
-// Ed25519ParsePublicKey 从 hex 字符串解析 Ed25519 公钥
+// Ed25519ParsePublicKey 从 PEM 或 Base64 字符串解析 Ed25519 公钥
 func Ed25519ParsePublicKey(publicKey string) (ed25519.PublicKey, error) {
 	if publicKey == "" {
 		return nil, errors.New("public key string is empty")
@@ -73,7 +73,7 @@ func Ed25519ParsePublicKey(publicKey string) (ed25519.PublicKey, error) {
 	return pub, nil
 }
 
-// Ed25519ParsePrivateKey 从 hex 字符串解析 Ed25519 私钥
+// Ed25519ParsePrivateKey 从 PEM 或 Base64 字符串解析 Ed25519 私钥
 func Ed25519ParsePrivateKey(privateKey string) (ed25519.PrivateKey, error) {
 	if privateKey == "" {
 		return nil, errors.New("private key string is empty")
@@ -108,10 +108,6 @@ func Ed25519Sign(content, prvKey string) (string, error) {
 		return "", err
 	}
 
-	if content == "" {
-		return "", errors.New("message is nil")
-	}
-
 	signature := ed25519.Sign(prv, []byte(content))
 
 	signStr := base64.StdEncoding.EncodeToString(signature)
@@ -123,10 +119,6 @@ func Ed25519Verify(origdata, ciphertext, publicKey string) (bool, error) {
 	pub, err := Ed25519ParsePublicKey(publicKey)
 	if err != nil {
 		return false, err
-	}
-
-	if origdata == "" {
-		return false, errors.New("message is nil")
 	}
 
 	body, err := base64.StdEncoding.DecodeString(ciphertext)

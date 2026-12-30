@@ -52,7 +52,10 @@ func DesEcbDecrypt(data, key []byte) []byte {
 		dst = dst[bs:]
 	}
 
-	out = pkcs5UnPadding(out)
+	out, err = pkcs5UnPadding(out, bs)
+	if err != nil {
+		return nil
+	}
 
 	return out
 }
@@ -63,8 +66,12 @@ func DesCbcEncrypt(data, key, iv []byte) []byte {
 	if err != nil {
 		return nil
 	}
+	bs := block.BlockSize()
+	if len(iv) != bs {
+		return nil
+	}
 
-	data = pkcs5Padding(data, block.BlockSize())
+	data = pkcs5Padding(data, bs)
 	cryptText := make([]byte, len(data))
 
 	blockMode := cipher.NewCBCEncrypter(block, iv)
@@ -78,11 +85,18 @@ func DesCbcDecrypt(data, key, iv []byte) []byte {
 	if err != nil {
 		return nil
 	}
+	bs := block.BlockSize()
+	if len(iv) != bs || len(data)%bs != 0 {
+		return nil
+	}
 
 	blockMode := cipher.NewCBCDecrypter(block, iv)
 	cryptText := make([]byte, len(data))
 	blockMode.CryptBlocks(cryptText, data)
-	cryptText = pkcs5UnPadding(cryptText)
+	cryptText, err = pkcs5UnPadding(cryptText, bs)
+	if err != nil {
+		return nil
+	}
 
 	return cryptText
 }
@@ -91,6 +105,9 @@ func DesCbcDecrypt(data, key, iv []byte) []byte {
 func DesCtrEncrypt(data, key, iv []byte) []byte {
 	block, err := des.NewCipher(key)
 	if err != nil {
+		return nil
+	}
+	if len(iv) != block.BlockSize() {
 		return nil
 	}
 
@@ -108,11 +125,17 @@ func DesCtrDecrypt(data, key, iv []byte) []byte {
 	if err != nil {
 		return nil
 	}
+	if len(iv) != block.BlockSize() {
+		return nil
+	}
 
 	blockMode := cipher.NewCTR(block, iv)
 	cryptText := make([]byte, len(data))
 	blockMode.XORKeyStream(cryptText, data)
-	cryptText = pkcs5UnPadding(cryptText)
+	cryptText, err = pkcs5UnPadding(cryptText, block.BlockSize())
+	if err != nil {
+		return nil
+	}
 
 	return cryptText
 }
@@ -121,6 +144,9 @@ func DesCtrDecrypt(data, key, iv []byte) []byte {
 func DesOfbEncrypt(data, key, iv []byte) []byte {
 	block, err := des.NewCipher(key)
 	if err != nil {
+		return nil
+	}
+	if len(iv) != block.BlockSize() {
 		return nil
 	}
 
@@ -138,11 +164,17 @@ func DesOfbDecrypt(data, key, iv []byte) []byte {
 	if err != nil {
 		return nil
 	}
+	if len(iv) != block.BlockSize() {
+		return nil
+	}
 
 	blockMode := cipher.NewOFB(block, iv)
 	cryptText := make([]byte, len(data))
 	blockMode.XORKeyStream(cryptText, data)
-	cryptText = pkcs5UnPadding(cryptText)
+	cryptText, err = pkcs5UnPadding(cryptText, block.BlockSize())
+	if err != nil {
+		return nil
+	}
 
 	return cryptText
 }
@@ -151,6 +183,9 @@ func DesOfbDecrypt(data, key, iv []byte) []byte {
 func DesCfbEncrypt(data, key, iv []byte) []byte {
 	block, err := des.NewCipher(key)
 	if err != nil {
+		return nil
+	}
+	if len(iv) != block.BlockSize() {
 		return nil
 	}
 
@@ -168,11 +203,17 @@ func DesCfbDecrypt(data, key, iv []byte) []byte {
 	if err != nil {
 		return nil
 	}
+	if len(iv) != block.BlockSize() {
+		return nil
+	}
 
 	blockMode := cipher.NewCFBDecrypter(block, iv)
 	cryptText := make([]byte, len(data))
 	blockMode.XORKeyStream(cryptText, data)
-	cryptText = pkcs5UnPadding(cryptText)
+	cryptText, err = pkcs5UnPadding(cryptText, block.BlockSize())
+	if err != nil {
+		return nil
+	}
 
 	return cryptText
 }

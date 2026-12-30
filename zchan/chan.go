@@ -6,6 +6,7 @@ package zchan
 
 import (
 	"fmt"
+	"sync"
 
 	"github.com/zngw/golib/ringbuffer"
 )
@@ -13,10 +14,16 @@ import (
 type ZChan[T any] struct {
 	In     chan<- T                  // 写入channel
 	Out    <-chan T                  // 读取channel
+	in     chan T                    // 内部可关闭的写入channel（与 In 指向同一 channel）
 	buffer *ringbuffer.RingBuffer[T] // 双向环形链表
+
+	closeOnce sync.Once
+	done      chan struct{} // process 结束且 Out 关闭后关闭
 }
 
-// Len uc中总共的元素数量
+// Len 返回当前约略的元素总数。
+// 注意：元素会在 In、内部 goroutine、buffer、Out 之间流转，
+// 并发传输的瞬间可能短暂多计（已进入 Out 但尚未从 buffer Pop）或漏计，因此不是精确快照。
 func (uc *ZChan[T]) Len() int {
 	return len(uc.In) + uc.BufLen() + len(uc.Out)
 }
@@ -39,89 +46,80 @@ func New[T any](initCapacity int) (ch *ZChan[T], err error) {
 
 	in := make(chan T, initCapacity)
 	out := make(chan T, initCapacity)
-	ch = &ZChan[T]{In: in, Out: out, buffer: rb}
+	ch = &ZChan[T]{In: in, Out: out, in: in, buffer: rb, done: make(chan struct{})}
 
 	go process(in, out, ch)
 
 	return
 }
 
-// 内部Worker Goroutine实现
-func process[T any](in, out chan T, ch *ZChan[T]) {
-	defer func() {
-		drainBuffer(ch, out)
-		close(out)
-	}()
-
-	// 不断从in中读取数据放入到out或者buf中
-loop:
-	for {
-		// 第一步：从in中读取数据
-		value, ok := <-in
-		if !ok {
-			// in 关闭了，退出loop
-			break loop
+// Close 关闭写入端 In，之后 process 会把剩余数据全部发送到 Out 再关闭 Out。
+// 可重复调用；若已通过 close(zc.In) 关闭过也不会 panic。
+// 注意：Close 不会等待剩余数据被消费，需要等待请配合 Wait，并确保消费者持续读取 Out。
+func (zc *ZChan[T]) Close() {
+	zc.closeOnce.Do(func() {
+		if zc.in == nil {
+			return
 		}
+		// 用户可能已直接 close(zc.In)，这里忽略重复关闭的 panic
+		defer func() { _ = recover() }()
+		close(zc.in)
+	})
+}
 
-		// 第二步：将数据存储到out或者buf中
-		if ch.buffer.Len() > 0 {
-			// 当buf中有数据时，新数据优先存放到buf中，确保数据FIFO原则
-			ch.buffer.Write(value)
-		} else {
-			// out 没有满,数据放入out中
-			select {
-			case out <- value:
-				continue
-			default:
-			}
-
-			// out 满了，数据放入buf中
-			ch.buffer.Write(value)
-		}
-
-		// 第三步：处理buf，一直尝试把buf中的数据放入到out中，直到buf中没有数据
-		for ch.buffer.Len() > 0 {
-			// 先尝试从 in 收新数据，避免阻塞
-			select {
-			case val, ok := <-in:
-				if !ok {
-					break loop
-				}
-				ch.buffer.Write(val)
-				continue // 继续尝试排 buffer
-			default:
-			}
-
-			// in 当前没数据，尝试把 buffer 头部发到 out
-			val, ok := ch.buffer.Peek()
-			if !ok {
-				break
-			}
-			select {
-			case out <- val:
-				ch.buffer.Pop() // 发送成功后再弹
-				if ch.buffer.IsEmpty() {
-					ch.buffer.Reset()
-				}
-			default:
-				// out 也满了，暂时排不动，回到外层继续从 in 收
-				break
-			}
-		}
+// Wait 阻塞等待内部 goroutine 处理完所有数据并关闭 Out
+func (zc *ZChan[T]) Wait() {
+	if zc.done != nil {
+		<-zc.done
 	}
 }
 
-func drainBuffer[T any](ch *ZChan[T], out chan T) {
-	for ch.buffer.Len() > 0 {
-		val, ok := ch.buffer.Pop()
-		if !ok {
-			break
+// 内部Worker Goroutine实现
+func process[T any](in <-chan T, out chan<- T, ch *ZChan[T]) {
+	defer func() {
+		close(out)
+		close(ch.done)
+	}()
+
+	// inCh 在 in 关闭后置为 nil，select 会因此禁用该分支，
+	// 后续只把 buffer 中的数据按 FIFO 全部发送给 out，发完再关闭 out
+	inCh := in
+	for {
+		if ch.buffer.Len() == 0 {
+			if inCh == nil {
+				return
+			}
+			value, ok := <-inCh
+			if !ok {
+				return
+			}
+			// out 有空位直接发送，否则进入 buffer
+			select {
+			case out <- value:
+			default:
+				ch.buffer.Write(value)
+			}
+			continue
 		}
 
+		// buffer 非空时同时等待新输入和输出机会，避免忙等，
+		// 且新输入总是追加到 buffer 尾部、输出总取 buffer 头部，保证 FIFO
+		val, ok := ch.buffer.Peek()
+		if !ok {
+			continue
+		}
 		select {
+		case v, okIn := <-inCh:
+			if !okIn {
+				inCh = nil
+				continue
+			}
+			ch.buffer.Write(v)
 		case out <- val:
-		default:
-			// out 已满或无人消费时直接丢弃，避免永久阻塞
+			ch.buffer.Pop()
+			if ch.buffer.IsEmpty() {
+				ch.buffer.Reset()
+			}
 		}
 	}
 }

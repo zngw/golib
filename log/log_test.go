@@ -34,7 +34,7 @@ type memLogWriter struct {
 }
 
 func (m *memLogWriter) WriteLog(p []byte, _ Level) (int, error) { return m.Write(p) }
-func (m *memLogWriter) CloseLog()                               {}
+func (m *memLogWriter) CloseLog() error                         { return nil }
 
 func newTestLogger(out io.Writer, caller bool) *Logger {
 	return &Logger{
